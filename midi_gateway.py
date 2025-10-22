@@ -75,6 +75,11 @@ class MIDIGateway:
         
         # 피어 목록 (연결된 원격 호스트)
         self.peers: List[tuple] = []
+        
+        # MIDI 포트 이름
+        self.midi_in_port_name = ""
+        self.midi_out_port_name = ""
+        self.network_info = ""
     
     def list_midi_ports(self):
         """MIDI 포트 목록 표시"""
@@ -168,7 +173,7 @@ class MIDIGateway:
                     self.stats['last_midi_in'] = time.time()
                     self.stats['last_network_tx'] = time.time()
             
-            self._print_midi_message("IN→NET", midi_bytes, Fore.GREEN)
+            self._print_midi_message("IN→NET", midi_bytes, Fore.GREEN, self.midi_in_port_name, self.network_info)
         
         except Exception as e:
             print(f"{Fore.RED}[오류] MIDI 입력 처리: {e}{Style.RESET_ALL if HAS_COLOR else ''}")
@@ -187,12 +192,12 @@ class MIDIGateway:
                     self.stats['last_network_rx'] = time.time()
                     self.stats['last_midi_out'] = time.time()
             
-            self._print_midi_message("NET→OUT", midi_bytes, Fore.CYAN)
+            self._print_midi_message("NET→OUT", midi_bytes, Fore.CYAN, self.network_info, self.midi_out_port_name)
         
         except Exception as e:
             print(f"{Fore.RED}[오류] 네트워크 수신 처리: {e}{Style.RESET_ALL if HAS_COLOR else ''}")
     
-    def _print_midi_message(self, direction: str, midi_bytes: bytes, color):
+    def _print_midi_message(self, direction: str, midi_bytes: bytes, color, from_port: str = "", to_port: str = ""):
         """MIDI 메시지 출력"""
         if not midi_bytes:
             return
@@ -201,6 +206,14 @@ class MIDIGateway:
         status = midi_bytes[0]
         msg_type = status & 0xF0
         channel = (status & 0x0F) + 1
+        
+        # 포트 정보 표시
+        if from_port and to_port:
+            port_info = f"[{from_port}] → [{to_port}]"
+        elif from_port:
+            port_info = f"[{from_port}]"
+        else:
+            port_info = ""
         
         # 메시지 타입별 포맷팅
         if msg_type == NOTE_ON and len(midi_bytes) >= 3:
@@ -224,7 +237,7 @@ class MIDIGateway:
             hex_str = ' '.join(f'{b:02X}' for b in midi_bytes)
             msg = f"MIDI     {hex_str}"
         
-        print(f"{color}[{timestamp}] {direction:7s} | {msg}{Style.RESET_ALL if HAS_COLOR else ''}")
+        print(f"{color}[{timestamp}] {port_info:45s} | {msg}{Style.RESET_ALL if HAS_COLOR else ''}")
     
     def start(self):
         """게이트웨이 시작"""
@@ -242,6 +255,7 @@ class MIDIGateway:
             self.midi_in.open_port(in_idx)
             self.midi_in.set_callback(self.on_midi_input)
             self.midi_in_opened = True
+            self.midi_in_port_name = in_ports[in_idx]
             print(f"{Fore.GREEN}✓ MIDI 입력: {in_ports[in_idx]}{Style.RESET_ALL if HAS_COLOR else ''}")
         
         # MIDI 출력 열기
@@ -249,6 +263,7 @@ class MIDIGateway:
         if out_idx >= 0:
             self.midi_out.open_port(out_idx)
             self.midi_out_opened = True
+            self.midi_out_port_name = out_ports[out_idx]
             print(f"{Fore.GREEN}✓ MIDI 출력: {out_ports[out_idx]}{Style.RESET_ALL if HAS_COLOR else ''}")
         
         # RTP-MIDI 수신 시작
@@ -261,6 +276,7 @@ class MIDIGateway:
             self.rtp_sender = RTPMIDIProtocol(session_name="MIDIGateway-TX")
             self.rtp_sender.start_sender(self.remote_host, self.remote_port)
             self.peers.append((self.remote_host, self.remote_port))
+            self.network_info = f"{self.remote_host}:{self.remote_port}"
             print(f"{Fore.GREEN}✓ 네트워크 송신: {self.remote_host}:{self.remote_port}{Style.RESET_ALL if HAS_COLOR else ''}")
         
         self.running = True
