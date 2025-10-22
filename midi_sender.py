@@ -1,0 +1,244 @@
+"""
+MIDI 송신 프로그램
+Windows MIDI 입력을 받아 RTP-MIDI로 네트워크 전송
+"""
+
+import argparse
+import sys
+import time
+import signal
+from typing import Optional
+
+try:
+    import rtmidi
+    from rtmidi.midiconstants import NOTE_ON, NOTE_OFF, CONTROL_CHANGE
+except ImportError:
+    print("오류: python-rtmidi가 설치되지 않았습니다.")
+    print("설치: pip install python-rtmidi")
+    sys.exit(1)
+
+try:
+    from colorama import init, Fore, Style
+    init(autoreset=True)
+    HAS_COLOR = True
+except ImportError:
+    HAS_COLOR = False
+
+from rtp_midi import RTPMIDIProtocol
+
+
+class MIDISender:
+    """MIDI 송신 클래스"""
+    
+    def __init__(self, host: str, port: int = 5004, midi_port: Optional[int] = None):
+        self.host = host
+        self.port = port
+        self.midi_port_index = midi_port
+        
+        # RTP-MIDI 프로토콜 초기화
+        self.rtp_midi = RTPMIDIProtocol(session_name="MIDISender")
+        
+        # MIDI 입력 초기화
+        self.midi_in = rtmidi.MidiIn()
+        self.running = False
+    
+    def list_midi_ports(self):
+        """사용 가능한 MIDI 포트 목록 출력"""
+        ports = self.midi_in.get_ports()
+        
+        if not ports:
+            print("사용 가능한 MIDI 입력 포트가 없습니다.")
+            return []
+        
+        print("\n=== 사용 가능한 MIDI 입력 포트 ===")
+        for i, port_name in enumerate(ports):
+            print(f"  [{i}] {port_name}")
+        print()
+        
+        return ports
+    
+    def select_midi_port(self) -> int:
+        """MIDI 포트 선택"""
+        ports = self.list_midi_ports()
+        
+        if not ports:
+            return -1
+        
+        if self.midi_port_index is not None:
+            if 0 <= self.midi_port_index < len(ports):
+                return self.midi_port_index
+            else:
+                print(f"오류: 포트 인덱스 {self.midi_port_index}가 유효하지 않습니다.")
+                return -1
+        
+        # 사용자 입력
+        while True:
+            try:
+                choice = input("MIDI 포트 선택 (번호 입력): ").strip()
+                port_idx = int(choice)
+                if 0 <= port_idx < len(ports):
+                    return port_idx
+                else:
+                    print(f"0부터 {len(ports)-1} 사이의 번호를 입력하세요.")
+            except ValueError:
+                print("올바른 숫자를 입력하세요.")
+            except KeyboardInterrupt:
+                return -1
+    
+    def midi_callback(self, event, data=None):
+        """MIDI 입력 콜백"""
+        message, deltatime = event
+        
+        if not message:
+            return
+        
+        # MIDI 메시지를 RTP-MIDI로 전송
+        try:
+            midi_bytes = bytes(message)
+            self.rtp_midi.send_midi(midi_bytes)
+            
+            # 메시지 출력
+            self._print_midi_message(midi_bytes)
+        
+        except Exception as e:
+            print(f"전송 오류: {e}")
+    
+    def _print_midi_message(self, midi_bytes: bytes):
+        """MIDI 메시지 출력"""
+        if not midi_bytes:
+            return
+        
+        status = midi_bytes[0]
+        msg_type = status & 0xF0
+        channel = (status & 0x0F) + 1
+        
+        # 메시지 타입별 출력
+        if msg_type == NOTE_ON and len(midi_bytes) >= 3:
+            note = midi_bytes[1]
+            velocity = midi_bytes[2]
+            if velocity > 0:
+                msg = f"Note ON  | Ch:{channel:2d} | Note:{note:3d} | Vel:{velocity:3d}"
+                color = Fore.GREEN if HAS_COLOR else ""
+            else:
+                msg = f"Note OFF | Ch:{channel:2d} | Note:{note:3d}"
+                color = Fore.YELLOW if HAS_COLOR else ""
+        
+        elif msg_type == NOTE_OFF and len(midi_bytes) >= 3:
+            note = midi_bytes[1]
+            msg = f"Note OFF | Ch:{channel:2d} | Note:{note:3d}"
+            color = Fore.YELLOW if HAS_COLOR else ""
+        
+        elif msg_type == CONTROL_CHANGE and len(midi_bytes) >= 3:
+            cc = midi_bytes[1]
+            value = midi_bytes[2]
+            msg = f"CC       | Ch:{channel:2d} | CC:{cc:3d} | Val:{value:3d}"
+            color = Fore.CYAN if HAS_COLOR else ""
+        
+        else:
+            hex_str = ' '.join(f'{b:02X}' for b in midi_bytes)
+            msg = f"MIDI     | {hex_str}"
+            color = Fore.WHITE if HAS_COLOR else ""
+        
+        print(f"{color}[송신] {msg}{Style.RESET_ALL if HAS_COLOR else ''}")
+    
+    def start(self):
+        """송신 시작"""
+        # MIDI 포트 선택
+        port_idx = self.select_midi_port()
+        if port_idx < 0:
+            print("MIDI 포트 선택이 취소되었습니다.")
+            return
+        
+        ports = self.midi_in.get_ports()
+        print(f"\n선택된 MIDI 포트: {ports[port_idx]}")
+        
+        # MIDI 입력 열기
+        self.midi_in.open_port(port_idx)
+        self.midi_in.set_callback(self.midi_callback)
+        
+        # RTP-MIDI 송신 시작
+        self.rtp_midi.start_sender(self.host, self.port)
+        
+        self.running = True
+        
+        print(f"\n{'='*60}")
+        print(f"  MIDI → RTP-MIDI 송신 시작")
+        print(f"  목적지: {self.host}:{self.port}")
+        print(f"  MIDI 입력: {ports[port_idx]}")
+        print(f"{'='*60}")
+        print("\nMIDI 입력 대기 중... (Ctrl+C로 종료)\n")
+        
+        # 메인 루프
+        try:
+            while self.running:
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            print("\n\n종료 신호 수신...")
+        finally:
+            self.stop()
+    
+    def stop(self):
+        """송신 중지"""
+        self.running = False
+        
+        if self.midi_in:
+            self.midi_in.close_port()
+        
+        if self.rtp_midi:
+            stats = self.rtp_midi.get_stats()
+            print(f"\n{'='*60}")
+            print("  전송 통계")
+            print(f"{'='*60}")
+            print(f"  전송 패킷: {stats['packets_sent']}")
+            print(f"  전송 바이트: {stats['bytes_sent']}")
+            print(f"  세션 시간: {stats['uptime']:.1f}초")
+            print(f"{'='*60}\n")
+            
+            self.rtp_midi.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="MIDI를 RTP-MIDI로 네트워크 전송",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+예제:
+  %(prog)s --host 192.168.1.100
+  %(prog)s --host 192.168.1.100 --port 5004 --midi-port 0
+        """
+    )
+    
+    parser.add_argument(
+        '--host',
+        required=True,
+        help='수신 호스트 IP 주소'
+    )
+    
+    parser.add_argument(
+        '--port',
+        type=int,
+        default=5004,
+        help='RTP-MIDI 포트 (기본값: 5004)'
+    )
+    
+    parser.add_argument(
+        '--midi-port',
+        type=int,
+        default=None,
+        help='MIDI 입력 포트 인덱스 (지정하지 않으면 선택 메뉴 표시)'
+    )
+    
+    args = parser.parse_args()
+    
+    # 송신 프로그램 시작
+    sender = MIDISender(
+        host=args.host,
+        port=args.port,
+        midi_port=args.midi_port
+    )
+    
+    sender.start()
+
+
+if __name__ == '__main__':
+    main()
