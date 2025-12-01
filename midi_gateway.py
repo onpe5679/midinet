@@ -1,15 +1,16 @@
 """
 MIDI 양방향 게이트웨이
-로컬 MIDI 포트 ↔ RTP-MIDI 네트워크 양방향 브릿지
-실시간 모니터링 기능 포함
+로컬 MIDI 포트 (물리/가상) ↔ RTP-MIDI 네트워크 양방향 브릿지
+루프 방지 및 가상 포트 생성 기능 포함
 """
 
 import argparse
 import sys
 import time
 import threading
+import hashlib
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Set, Dict
 
 try:
     import rtmidi
@@ -27,37 +28,50 @@ except ImportError:
     HAS_COLOR = False
 
 from rtp_midi import RTPMIDIProtocol
-
+from virtual_midi import VirtualMIDIPort, check_virtual_midi_support
 
 class MIDIGateway:
-    """양방향 MIDI 게이트웨이"""
+    """양방향 MIDI 게이트웨이 (가상 포트 및 루프 방지 지원)"""
     
     def __init__(self, 
                  local_port: int = 5004,
                  remote_host: Optional[str] = None,
                  remote_port: int = 5004,
                  midi_in_port: Optional[int] = None,
-                 midi_out_port: Optional[int] = None):
+                 midi_out_port: Optional[int] = None,
+                 use_virtual: bool = False,
+                 virtual_name: str = "MIDIGateway"):
         
         self.local_port = local_port
         self.remote_host = remote_host
         self.remote_port = remote_port
+        
+        # 가상 포트 설정
+        self.use_virtual = use_virtual
+        self.virtual_name = virtual_name
+        self.virtual_in: Optional[VirtualMIDIPort] = None
+        self.virtual_out: Optional[VirtualMIDIPort] = None
+        
+        # 물리 포트 설정
         self.midi_in_port_index = midi_in_port
         self.midi_out_port_index = midi_out_port
-        
-        # RTP-MIDI 프로토콜 (송신용)
-        self.rtp_sender: Optional[RTPMIDIProtocol] = None
-        # RTP-MIDI 프로토콜 (수신용)
-        self.rtp_receiver = RTPMIDIProtocol(session_name="MIDIGateway-RX")
-        
-        # MIDI 포트
         self.midi_in = rtmidi.MidiIn()
         self.midi_out = rtmidi.MidiOut()
+        
+        # RTP-MIDI 프로토콜
+        self.rtp_sender: Optional[RTPMIDIProtocol] = None
+        self.rtp_receiver = RTPMIDIProtocol(session_name=f"{virtual_name}-RX")
         
         # 상태
         self.running = False
         self.start_time = None
         
+        # 루프 방지 캐시 (메시지 해시 + 타임스탬프)
+        self.sent_to_network_cache: Dict[str, float] = {}
+        self.sent_to_local_cache: Dict[str, float] = {}
+        self.cache_lock = threading.Lock()
+        self.CACHE_TTL = 0.5  # 0.5초 동안 에코/루프백 감지
+
         # 통계
         self.stats_lock = threading.Lock()
         self.stats = {
@@ -65,377 +79,280 @@ class MIDIGateway:
             'midi_out_count': 0,
             'network_tx_count': 0,
             'network_rx_count': 0,
-            'network_tx_bytes': 0,
-            'network_rx_bytes': 0,
-            'last_midi_in': None,
-            'last_midi_out': None,
-            'last_network_tx': None,
-            'last_network_rx': None,
+            'dropped_loops': 0
         }
         
-        # 피어 목록 (연결된 원격 호스트)
-        self.peers: List[tuple] = []
-        
-        # MIDI 포트 이름
-        self.midi_in_port_name = ""
-        self.midi_out_port_name = ""
+        self.midi_in_port_name = "Virtual In" if use_virtual else ""
+        self.midi_out_port_name = "Virtual Out" if use_virtual else ""
         self.network_info = ""
-    
-    def list_midi_ports(self):
-        """MIDI 포트 목록 표시"""
-        in_ports = self.midi_in.get_ports()
-        out_ports = self.midi_out.get_ports()
+
+    def _get_message_hash(self, midi_bytes: bytes) -> str:
+        """메시지 해시 생성"""
+        return hashlib.md5(midi_bytes).hexdigest()
+
+    def _check_and_update_cache(self, cache: Dict[str, float], midi_bytes: bytes, check_only: bool = False) -> bool:
+        """
+        캐시 확인 및 업데이트
+        check_only=True: 캐시에 있는지 확인만 함 (있으면 True 반환 -> 루프임)
+        check_only=False: 캐시에 추가함 (나중에 들어올 에코를 대비)
+        """
+        msg_hash = self._get_message_hash(midi_bytes)
+        now = time.time()
         
-        print(f"\n{Fore.CYAN}=== 사용 가능한 MIDI 포트 ==={Style.RESET_ALL if HAS_COLOR else ''}")
-        
-        print(f"\n{Fore.YELLOW}[입력 포트]{Style.RESET_ALL if HAS_COLOR else ''}")
-        if in_ports:
-            for i, port_name in enumerate(in_ports):
-                print(f"  [{i}] {port_name}")
-        else:
-            print("  (없음)")
-        
-        print(f"\n{Fore.YELLOW}[출력 포트]{Style.RESET_ALL if HAS_COLOR else ''}")
-        if out_ports:
-            for i, port_name in enumerate(out_ports):
-                print(f"  [{i}] {port_name}")
-        else:
-            print("  (없음)")
-        
-        print()
-        return in_ports, out_ports
-    
-    def select_midi_ports(self) -> tuple:
-        """MIDI 포트 선택"""
-        in_ports, out_ports = self.list_midi_ports()
-        
-        # 입력 포트 선택
-        if self.midi_in_port_index is not None:
-            in_idx = self.midi_in_port_index
-        elif in_ports:
-            while True:
-                try:
-                    choice = input("MIDI 입력 포트 선택 (번호 입력, 없으면 Enter): ").strip()
-                    if not choice:
-                        in_idx = -1
-                        break
-                    in_idx = int(choice)
-                    if 0 <= in_idx < len(in_ports):
-                        break
-                    print(f"0부터 {len(in_ports)-1} 사이의 번호를 입력하세요.")
-                except ValueError:
-                    print("올바른 숫자를 입력하세요.")
-                except KeyboardInterrupt:
-                    return -1, -1
-        else:
-            in_idx = -1
-        
-        # 출력 포트 선택
-        if self.midi_out_port_index is not None:
-            out_idx = self.midi_out_port_index
-        elif out_ports:
-            while True:
-                try:
-                    choice = input("MIDI 출력 포트 선택 (번호 입력, 없으면 Enter): ").strip()
-                    if not choice:
-                        out_idx = -1
-                        break
-                    out_idx = int(choice)
-                    if 0 <= out_idx < len(out_ports):
-                        break
-                    print(f"0부터 {len(out_ports)-1} 사이의 번호를 입력하세요.")
-                except ValueError:
-                    print("올바른 숫자를 입력하세요.")
-                except KeyboardInterrupt:
-                    return -1, -1
-        else:
-            out_idx = -1
-        
-        return in_idx, out_idx
-    
-    def on_midi_input(self, event, data=None):
-        """MIDI 입력 콜백 (로컬 → 네트워크)"""
-        message, deltatime = event
-        
-        if not message:
-            return
-        
-        try:
-            midi_bytes = bytes(message)
+        with self.cache_lock:
+            # 만료된 캐시 정리
+            expired = [k for k, v in cache.items() if now - v > self.CACHE_TTL]
+            for k in expired:
+                del cache[k]
             
-            # 네트워크로 전송
+            if check_only:
+                # 확인 모드: 캐시에 있으면 True (루프/에코 감지됨)
+                if msg_hash in cache:
+                    # 한번 감지된건 지워주는게 좋을까? 
+                    # 에코가 여러번 올 수도 있지만, 보통 한번 옴.
+                    # 일단 유지 (TTL로 만료)
+                    return True
+                return False
+            else:
+                # 등록 모드: 캐시에 추가
+                cache[msg_hash] = now
+                return False
+
+    def on_midi_input(self, event, data=None):
+        """물리 MIDI 입력 콜백"""
+        message, _ = event
+        if message:
+            self.process_midi_input(bytes(message), source_name=self.midi_in_port_name)
+
+    def on_virtual_input(self, midi_bytes: bytes):
+        """가상 MIDI 입력 콜백"""
+        self.process_midi_input(midi_bytes, source_name=f"{self.virtual_name} In")
+
+    def process_midi_input(self, midi_bytes: bytes, source_name: str):
+        """MIDI 입력 처리 (로컬 -> 네트워크)"""
+        if not midi_bytes:
+            return
+
+        # 1. 로컬 루프백 체크
+        # 우리가 최근에 로컬로 출력한 메시지가 다시 들어온 것인지 확인
+        if self._check_and_update_cache(self.sent_to_local_cache, midi_bytes, check_only=True):
+            with self.stats_lock:
+                self.stats['dropped_loops'] += 1
+            return
+
+        try:
+            # 2. 네트워크로 전송
             if self.rtp_sender:
                 self.rtp_sender.send_midi(midi_bytes)
+                
+                # 3. 네트워크 에코 대비: "내가 네트워크로 보냈다"고 기록
+                self._check_and_update_cache(self.sent_to_network_cache, midi_bytes, check_only=False)
                 
                 with self.stats_lock:
                     self.stats['midi_in_count'] += 1
                     self.stats['network_tx_count'] += 1
-                    self.stats['last_midi_in'] = time.time()
-                    self.stats['last_network_tx'] = time.time()
             
-            self._print_midi_message("IN→NET", midi_bytes, Fore.GREEN, self.midi_in_port_name, self.network_info)
+            self._print_midi_message("LOC→NET", midi_bytes, Fore.GREEN, source_name, self.network_info)
         
         except Exception as e:
             print(f"{Fore.RED}[오류] MIDI 입력 처리: {e}{Style.RESET_ALL if HAS_COLOR else ''}")
-    
+
     def on_network_received(self, midi_bytes: bytes):
-        """네트워크 수신 콜백 (네트워크 → 로컬)"""
+        """네트워크 수신 콜백 (네트워크 -> 로컬)"""
+        
+        # 1. 네트워크 에코 체크
+        # 우리가 최근에 네트워크로 보낸 메시지가 반사되어 돌아온 것인지 확인
+        if self._check_and_update_cache(self.sent_to_network_cache, midi_bytes, check_only=True):
+            with self.stats_lock:
+                self.stats['dropped_loops'] += 1
+            return
+
         try:
-            # MIDI 출력으로 전송
-            if self.midi_out and hasattr(self, 'midi_out_opened') and self.midi_out_opened:
-                message = list(midi_bytes)
-                self.midi_out.send_message(message)
-                
-                with self.stats_lock:
-                    self.stats['network_rx_count'] += 1
-                    self.stats['midi_out_count'] += 1
-                    self.stats['last_network_rx'] = time.time()
-                    self.stats['last_midi_out'] = time.time()
+            # 2. 로컬로 출력
+            if not self.use_virtual and self.midi_out_opened:
+                self.midi_out.send_message(list(midi_bytes))
             
-            self._print_midi_message("NET→OUT", midi_bytes, Fore.CYAN, self.network_info, self.midi_out_port_name)
+            if self.use_virtual and self.virtual_out:
+                self.virtual_out.send_message(midi_bytes)
+            
+            # 3. 로컬 루프백 대비: "내가 로컬로 보냈다"고 기록
+            self._check_and_update_cache(self.sent_to_local_cache, midi_bytes, check_only=False)
+                
+            with self.stats_lock:
+                self.stats['network_rx_count'] += 1
+                self.stats['midi_out_count'] += 1
+            
+            target_name = f"{self.virtual_name} Out" if self.use_virtual else self.midi_out_port_name
+            self._print_midi_message("NET→LOC", midi_bytes, Fore.CYAN, self.network_info, target_name)
         
         except Exception as e:
             print(f"{Fore.RED}[오류] 네트워크 수신 처리: {e}{Style.RESET_ALL if HAS_COLOR else ''}")
-    
+
     def _print_midi_message(self, direction: str, midi_bytes: bytes, color, from_port: str = "", to_port: str = ""):
         """MIDI 메시지 출력"""
-        if not midi_bytes:
-            return
+        if not midi_bytes: return
         
         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         status = midi_bytes[0]
         msg_type = status & 0xF0
         channel = (status & 0x0F) + 1
         
-        # 포트 정보 표시
-        if from_port and to_port:
-            port_info = f"[{from_port}] → [{to_port}]"
-        elif from_port:
-            port_info = f"[{from_port}]"
-        else:
-            port_info = ""
+        port_info = f"[{from_port}] → [{to_port}]" if from_port and to_port else f"[{from_port}]"
         
-        # 메시지 타입별 포맷팅
         if msg_type == NOTE_ON and len(midi_bytes) >= 3:
-            note = midi_bytes[1]
-            velocity = midi_bytes[2]
-            if velocity > 0:
-                msg = f"Note ON  Ch:{channel:2d} Note:{note:3d} Vel:{velocity:3d}"
-            else:
-                msg = f"Note OFF Ch:{channel:2d} Note:{note:3d}"
-        
+            note, vel = midi_bytes[1], midi_bytes[2]
+            msg = f"Note ON  Ch:{channel:2d} Note:{note:3d} Vel:{vel:3d}" if vel > 0 else f"Note OFF Ch:{channel:2d} Note:{note:3d}"
         elif msg_type == NOTE_OFF and len(midi_bytes) >= 3:
-            note = midi_bytes[1]
-            msg = f"Note OFF Ch:{channel:2d} Note:{note:3d}"
-        
+            msg = f"Note OFF Ch:{channel:2d} Note:{midi_bytes[1]:3d}"
         elif msg_type == CONTROL_CHANGE and len(midi_bytes) >= 3:
-            cc = midi_bytes[1]
-            value = midi_bytes[2]
-            msg = f"CC       Ch:{channel:2d} CC:{cc:3d}  Val:{value:3d}"
-        
+            msg = f"CC       Ch:{channel:2d} CC:{midi_bytes[1]:3d}  Val:{midi_bytes[2]:3d}"
         else:
-            hex_str = ' '.join(f'{b:02X}' for b in midi_bytes)
-            msg = f"MIDI     {hex_str}"
+            msg = f"MIDI     {' '.join(f'{b:02X}' for b in midi_bytes)}"
         
         print(f"{color}[{timestamp}] {port_info:45s} | {msg}{Style.RESET_ALL if HAS_COLOR else ''}")
-    
+
     def start(self):
         """게이트웨이 시작"""
-        in_ports, out_ports = self.midi_in.get_ports(), self.midi_out.get_ports()
-        
-        # MIDI 포트 선택
-        in_idx, out_idx = self.select_midi_ports()
-        
-        if in_idx < 0 and out_idx < 0:
-            print(f"{Fore.YELLOW}경고: MIDI 포트가 선택되지 않았습니다. 네트워크 전용 모드로 실행합니다.{Style.RESET_ALL if HAS_COLOR else ''}")
-        
-        # MIDI 입력 열기
-        self.midi_in_opened = False
-        if in_idx >= 0:
-            self.midi_in.open_port(in_idx)
-            self.midi_in.set_callback(self.on_midi_input)
-            self.midi_in_opened = True
-            self.midi_in_port_name = in_ports[in_idx]
-            print(f"{Fore.GREEN}✓ MIDI 입력: {in_ports[in_idx]}{Style.RESET_ALL if HAS_COLOR else ''}")
-        
-        # MIDI 출력 열기
-        self.midi_out_opened = False
-        if out_idx >= 0:
-            self.midi_out.open_port(out_idx)
-            self.midi_out_opened = True
-            self.midi_out_port_name = out_ports[out_idx]
-            print(f"{Fore.GREEN}✓ MIDI 출력: {out_ports[out_idx]}{Style.RESET_ALL if HAS_COLOR else ''}")
-        
-        # RTP-MIDI 수신 시작
+        print(f"\n{Fore.CYAN}=== MIDI Gateway 시작 ==={Style.RESET_ALL if HAS_COLOR else ''}")
+
+        # 1. 가상 포트 모드
+        if self.use_virtual:
+            if not check_virtual_midi_support():
+                print(f"{Fore.RED}오류: 가상 MIDI 드라이버(teVirtualMIDI)를 사용할 수 없습니다.{Style.RESET_ALL if HAS_COLOR else ''}")
+                return
+                
+            try:
+                # Input 포트 생성 (우리가 읽을 포트)
+                # 외부 앱(StreamDeck)은 여기로 보냄 -> "Gateway In"
+                in_name = f"{self.virtual_name} In"
+                self.virtual_in = VirtualMIDIPort(in_name, is_input=True)
+                self.virtual_in.set_callback(self.on_virtual_input)
+                self.virtual_in.open()
+                print(f"{Fore.GREEN}[OK] 가상 입력 포트 생성됨: {in_name}{Style.RESET_ALL if HAS_COLOR else ''}")
+                
+                # Output 포트 생성 (우리가 쓸 포트)
+                # 외부 앱(StudioOne)은 여기서 받음 -> "Gateway Out"
+                out_name = f"{self.virtual_name} Out"
+                self.virtual_out = VirtualMIDIPort(out_name, is_input=False)
+                self.virtual_out.open()
+                print(f"{Fore.GREEN}[OK] 가상 출력 포트 생성됨: {out_name}{Style.RESET_ALL if HAS_COLOR else ''}")
+                
+            except Exception as e:
+                print(f"{Fore.RED}가상 포트 생성 실패: {e}{Style.RESET_ALL if HAS_COLOR else ''}")
+                return
+
+        # 2. 물리 포트 모드
+        else:
+            in_ports = self.midi_in.get_ports()
+            out_ports = self.midi_out.get_ports()
+            
+            # 포트 선택 로직 (이전과 동일)
+            in_idx = self.midi_in_port_index if self.midi_in_port_index is not None else -1
+            out_idx = self.midi_out_port_index if self.midi_out_port_index is not None else -1
+            
+            if in_idx == -1 and out_idx == -1:
+                # CLI 인자가 없으면 목록 보여주고 선택
+                print("\n[입력 포트]")
+                for i, p in enumerate(in_ports): print(f"  [{i}] {p}")
+                print("\n[출력 포트]")
+                for i, p in enumerate(out_ports): print(f"  [{i}] {p}")
+                
+                try:
+                    i = input("\n입력 포트 번호 (Enter=없음): ")
+                    in_idx = int(i) if i.strip() else -1
+                    o = input("출력 포트 번호 (Enter=없음): ")
+                    out_idx = int(o) if o.strip() else -1
+                except: pass
+
+            self.midi_in_opened = False
+            if in_idx >= 0 and in_idx < len(in_ports):
+                self.midi_in.open_port(in_idx)
+                self.midi_in.set_callback(self.on_midi_input)
+                self.midi_in_opened = True
+                self.midi_in_port_name = in_ports[in_idx]
+                print(f"{Fore.GREEN}[OK] 물리 입력: {self.midi_in_port_name}{Style.RESET_ALL if HAS_COLOR else ''}")
+
+            self.midi_out_opened = False
+            if out_idx >= 0 and out_idx < len(out_ports):
+                self.midi_out.open_port(out_idx)
+                self.midi_out_opened = True
+                self.midi_out_port_name = out_ports[out_idx]
+                print(f"{Fore.GREEN}[OK] 물리 출력: {self.midi_out_port_name}{Style.RESET_ALL if HAS_COLOR else ''}")
+
+        # 3. 네트워크 시작
         self.rtp_receiver.on_midi_received = self.on_network_received
         self.rtp_receiver.start_receiver(self.local_port, "0.0.0.0")
-        print(f"{Fore.GREEN}✓ 네트워크 수신: 0.0.0.0:{self.local_port}{Style.RESET_ALL if HAS_COLOR else ''}")
+        print(f"{Fore.GREEN}[OK] 네트워크 수신: 0.0.0.0:{self.local_port}{Style.RESET_ALL if HAS_COLOR else ''}")
         
-        # RTP-MIDI 송신 시작 (원격 호스트가 지정된 경우)
         if self.remote_host:
-            self.rtp_sender = RTPMIDIProtocol(session_name="MIDIGateway-TX")
+            self.rtp_sender = RTPMIDIProtocol(session_name=f"{self.virtual_name}-TX")
             self.rtp_sender.start_sender(self.remote_host, self.remote_port)
-            self.peers.append((self.remote_host, self.remote_port))
             self.network_info = f"{self.remote_host}:{self.remote_port}"
-            print(f"{Fore.GREEN}✓ 네트워크 송신: {self.remote_host}:{self.remote_port}{Style.RESET_ALL if HAS_COLOR else ''}")
-        
+            print(f"{Fore.GREEN}[OK] 네트워크 송신: {self.network_info}{Style.RESET_ALL if HAS_COLOR else ''}")
+
         self.running = True
         self.start_time = time.time()
         
-        # 상태 출력
-        self._print_header()
+        # 모니터링 스레드
+        threading.Thread(target=self._monitor_loop, daemon=True).start()
         
-        # 모니터링 스레드 시작
-        monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
-        monitor_thread.start()
-        
-        # 메인 루프
         try:
-            print(f"\n{Fore.YELLOW}게이트웨이 실행 중... (Ctrl+C로 종료){Style.RESET_ALL if HAS_COLOR else ''}\n")
+            print(f"\n{Fore.YELLOW}실행 중... (Ctrl+C로 종료){Style.RESET_ALL if HAS_COLOR else ''}")
             while self.running:
                 time.sleep(0.1)
         except KeyboardInterrupt:
-            print(f"\n\n{Fore.YELLOW}종료 신호 수신...{Style.RESET_ALL if HAS_COLOR else ''}")
+            print("\n종료 중...")
         finally:
             self.stop()
-    
-    def _print_header(self):
-        """헤더 출력"""
-        print(f"\n{Fore.CYAN}{'='*80}{Style.RESET_ALL if HAS_COLOR else ''}")
-        print(f"{Fore.CYAN}  MIDI 양방향 게이트웨이 시작{Style.RESET_ALL if HAS_COLOR else ''}")
-        print(f"{Fore.CYAN}{'='*80}{Style.RESET_ALL if HAS_COLOR else ''}")
-        print(f"{Fore.WHITE}  수신 포트: {self.local_port}{Style.RESET_ALL if HAS_COLOR else ''}")
-        if self.remote_host:
-            print(f"{Fore.WHITE}  송신 대상: {self.remote_host}:{self.remote_port}{Style.RESET_ALL if HAS_COLOR else ''}")
-        print(f"{Fore.CYAN}{'='*80}{Style.RESET_ALL if HAS_COLOR else ''}\n")
-    
-    def _monitor_loop(self):
-        """모니터링 루프 (5초마다 통계 출력)"""
-        last_stats_time = time.time()
-        
-        while self.running:
-            time.sleep(1)
-            
-            # 5초마다 통계 출력
-            if time.time() - last_stats_time >= 5:
-                self._print_stats()
-                last_stats_time = time.time()
-    
-    def _print_stats(self):
-        """통계 출력"""
-        with self.stats_lock:
-            uptime = time.time() - self.start_time if self.start_time else 0
-            
-            # RTP 통계 가져오기
-            rtp_rx_stats = self.rtp_receiver.get_stats()
-            rtp_tx_stats = self.rtp_sender.get_stats() if self.rtp_sender else {}
-            
-            print(f"\n{Back.BLUE}{Fore.WHITE}{'[ 통계 ]':^80}{Style.RESET_ALL if HAS_COLOR else ''}")
-            print(f"{Fore.YELLOW}실행 시간: {uptime:.1f}초{Style.RESET_ALL if HAS_COLOR else ''}")
-            print(f"{Fore.GREEN}MIDI 입력 → 네트워크: {self.stats['midi_in_count']} 메시지{Style.RESET_ALL if HAS_COLOR else ''}")
-            print(f"{Fore.CYAN}네트워크 → MIDI 출력: {self.stats['midi_out_count']} 메시지{Style.RESET_ALL if HAS_COLOR else ''}")
-            print(f"{Fore.WHITE}네트워크 송신: {rtp_tx_stats.get('packets_sent', 0)} 패킷, {rtp_tx_stats.get('bytes_sent', 0)} bytes{Style.RESET_ALL if HAS_COLOR else ''}")
-            print(f"{Fore.WHITE}네트워크 수신: {rtp_rx_stats.get('packets_received', 0)} 패킷, {rtp_rx_stats.get('bytes_received', 0)} bytes{Style.RESET_ALL if HAS_COLOR else ''}")
-            
-            if rtp_rx_stats.get('remote_address'):
-                addr = rtp_rx_stats['remote_address']
-                print(f"{Fore.MAGENTA}연결된 피어: {addr[0]}:{addr[1]}{Style.RESET_ALL if HAS_COLOR else ''}")
-            
-            print(f"{Fore.BLUE}{'─'*80}{Style.RESET_ALL if HAS_COLOR else ''}\n")
-    
-    def stop(self):
-        """게이트웨이 중지"""
-        self.running = False
-        
-        if self.midi_in_opened:
-            self.midi_in.close_port()
-        
-        if self.midi_out_opened:
-            self.midi_out.close_port()
-        
-        if self.rtp_receiver:
-            self.rtp_receiver.stop()
-        
-        if self.rtp_sender:
-            self.rtp_sender.stop()
-        
-        # 최종 통계 출력
-        print(f"\n{Fore.CYAN}{'='*80}{Style.RESET_ALL if HAS_COLOR else ''}")
-        print(f"{Fore.CYAN}  최종 통계{Style.RESET_ALL if HAS_COLOR else ''}")
-        print(f"{Fore.CYAN}{'='*80}{Style.RESET_ALL if HAS_COLOR else ''}")
-        
-        with self.stats_lock:
-            uptime = time.time() - self.start_time if self.start_time else 0
-            print(f"{Fore.YELLOW}총 실행 시간: {uptime:.1f}초{Style.RESET_ALL if HAS_COLOR else ''}")
-            print(f"{Fore.GREEN}MIDI 입력 총 메시지: {self.stats['midi_in_count']}{Style.RESET_ALL if HAS_COLOR else ''}")
-            print(f"{Fore.CYAN}MIDI 출력 총 메시지: {self.stats['midi_out_count']}{Style.RESET_ALL if HAS_COLOR else ''}")
-        
-        print(f"{Fore.CYAN}{'='*80}{Style.RESET_ALL if HAS_COLOR else ''}\n")
 
+    def _monitor_loop(self):
+        while self.running:
+            time.sleep(5)
+            self._print_stats()
+
+    def _print_stats(self):
+        with self.stats_lock:
+            uptime = time.time() - self.start_time
+            print(f"\n{Back.BLUE}{Fore.WHITE}[ 통계 - {uptime:.0f}초 ]{Style.RESET_ALL if HAS_COLOR else ''}")
+            print(f"  Local -> Net : {self.stats['midi_in_count']}")
+            print(f"  Net -> Local : {self.stats['midi_out_count']}")
+            print(f"  Loop Dropped : {self.stats['dropped_loops']}")
+            print(f"{Fore.BLUE}{'─'*40}{Style.RESET_ALL if HAS_COLOR else ''}\n")
+
+    def stop(self):
+        self.running = False
+        if self.use_virtual:
+            if self.virtual_in: self.virtual_in.close()
+            if self.virtual_out: self.virtual_out.close()
+        else:
+            if hasattr(self, 'midi_in_opened') and self.midi_in_opened: self.midi_in.close_port()
+            if hasattr(self, 'midi_out_opened') and self.midi_out_opened: self.midi_out.close_port()
+            
+        if self.rtp_receiver: self.rtp_receiver.stop()
+        if self.rtp_sender: self.rtp_sender.stop()
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="MIDI 양방향 게이트웨이 - 로컬 MIDI ↔ RTP-MIDI 네트워크 브릿지",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-예제:
-  # 수신만 (다른 곳에서 연결 대기)
-  %(prog)s --port 5004
-
-  # 송수신 양방향 (특정 호스트로 송신)
-  %(prog)s --port 5004 --remote 192.168.1.100
-
-  # MIDI 포트 자동 선택
-  %(prog)s --port 5004 --remote 192.168.1.100 --midi-in 0 --midi-out 0
-        """
-    )
-    
-    parser.add_argument(
-        '--port',
-        type=int,
-        default=5004,
-        help='로컬 수신 포트 (기본값: 5004)'
-    )
-    
-    parser.add_argument(
-        '--remote',
-        help='원격 호스트 IP (송신 대상, 선택사항)'
-    )
-    
-    parser.add_argument(
-        '--remote-port',
-        type=int,
-        default=5004,
-        help='원격 포트 (기본값: 5004)'
-    )
-    
-    parser.add_argument(
-        '--midi-in',
-        type=int,
-        default=None,
-        help='MIDI 입력 포트 인덱스'
-    )
-    
-    parser.add_argument(
-        '--midi-out',
-        type=int,
-        default=None,
-        help='MIDI 출력 포트 인덱스'
-    )
+    parser = argparse.ArgumentParser(description="MIDI Gateway with Virtual Ports")
+    parser.add_argument('--port', type=int, default=5004, help='Local Port')
+    parser.add_argument('--remote', help='Remote Host IP')
+    parser.add_argument('--remote-port', type=int, default=5004, help='Remote Port')
+    parser.add_argument('--midi-in', type=int, default=None)
+    parser.add_argument('--midi-out', type=int, default=None)
+    parser.add_argument('--virtual', action='store_true', help='Use Virtual MIDI Ports')
+    parser.add_argument('--name', default='MIDIGateway', help='Virtual Port Base Name')
     
     args = parser.parse_args()
     
-    # 게이트웨이 시작
     gateway = MIDIGateway(
         local_port=args.port,
         remote_host=args.remote,
         remote_port=args.remote_port,
         midi_in_port=args.midi_in,
-        midi_out_port=args.midi_out
+        midi_out_port=args.midi_out,
+        use_virtual=args.virtual,
+        virtual_name=args.name
     )
-    
     gateway.start()
-
 
 if __name__ == '__main__':
     main()
