@@ -1,6 +1,0 @@
-Add port information to monitoring display
-
-- Show MIDI port names in message logs
-- Display source and destination ports
-- Format: [PortA] → [PortB] for better tracking
-- Improve message readability

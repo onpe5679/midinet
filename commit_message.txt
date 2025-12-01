@@ -1,8 +1,0 @@
-Initial commit: RTP-MIDI bidirectional gateway
-
-- Implement RTP-MIDI protocol (RFC 4695)
-- Create bidirectional MIDI gateway for network communication
-- Add real-time monitoring with statistics
-- Support multiple computer connections
-- Setup virtual environment with all dependencies
-- Comprehensive documentation and guides
